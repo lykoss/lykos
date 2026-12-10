@@ -402,6 +402,9 @@ class PactBreakerMode(GameMode):
                 elif location is Streets:
                     # streets is guaranteed to give a clue token each night (as long as clue tokens remain)
                     num_evidence = 2
+                elif location is VillageSquare:
+                    # evidence in square identifies who is in the stocks
+                    evidence_target = self.in_stocks
 
                 if num_evidence >= 2:
                     if evidence_target is not None:
