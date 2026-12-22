@@ -56,7 +56,8 @@ def can_abstain(var: GameState, votee: User) -> bool:
 
 def get_forced_votes(var: GameState, target: User) -> set[User]:
     """Retrieve the players who are being forced to vote target."""
-    return {votee for votee, targets in FORCED_TARGETS.items() if target in targets}
+    return {votee for votee, targets in FORCED_TARGETS.items()
+            if target in targets and FORCED_COUNTS.get(votee, 0) > 0}
 
 def get_all_forced_votes(var: GameState) -> set[User]:
     """Retrieve the players who are being forced to vote."""
@@ -75,7 +76,7 @@ def on_del_player(evt: Event, var: GameState, player: User, allroles: set[str], 
         if not FORCED_TARGETS[votee]:
             # nothing left to force a vote on
             del FORCED_TARGETS[votee]
-            if FORCED_COUNTS[votee] > 0:
+            if FORCED_COUNTS.get(votee, 0) > 0:
                 del FORCED_COUNTS[votee]
 
 @event_listener("revealroles")
