@@ -36,11 +36,11 @@ import urllib.error
 from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Optional
-from weakref import WeakValueDictionary
 
 import src
 from src import db, config, locks, dispatcher, channels, users, hooks, handler, trans, reaper, context, relay, votes
 from src.channels import Channel
+from src.startup import StartupModes
 from src.users import User
 from src.random import random
 
@@ -95,43 +95,11 @@ def connect_callback():
     if SIGUSR2:
         signal.signal(SIGUSR2, sighandler)
 
-    quiet_mode = get_ircd().quiet_mode
-    # The channel status set survives nick/account swaps but is replaced on
-    # rejoin. Weak references keep an incomplete startup from retaining users.
-    voiced_at_who: WeakValueDictionary[int, set[str]] | None = None
-    mode_seen = False
-    server_sync = False
-    quiet_changes: list[tuple[str, str]] | None = None
-
-    def finish_startup_modes():
-        if voiced_at_who is None or not mode_seen or quiet_changes is None:
-            return
-
-        mode_change_listener.remove("mode_change")
-        # Server sync owns voice and moderation once requested. A late
-        # quiet list must never replay corrections from the WHO snapshot.
-        changes: list[str | tuple[str, User | str]] = []
-        if not server_sync:
-            changes.append("-m")
-            mode = hooks.Features["PREFIX"]["+"]
-            for user in channels.Main.modes.get(mode, ()):
-                if id(user.channels[channels.Main]) in voiced_at_who:
-                    changes.append(("-" + mode, user))
-        voiced_at_who.clear()
-        changes.extend(quiet_changes)
-        if changes:
-            channels.Main.mode(*changes)
+    startup_modes = StartupModes(get_ircd())
 
     def who_end(event, request):
-        nonlocal voiced_at_who
         if request is channels.Main:
-            if quiet_mode:
-                mode = hooks.Features["PREFIX"]["+"]
-                voiced_at_who = WeakValueDictionary()
-                for user in channels.Main.modes.get(mode, ()):
-                    status = user.channels[request]
-                    voiced_at_who[id(status)] = status
-                finish_startup_modes()
+            startup_modes.who_end(request)
 
             # Expire tempbans
             expire_tempbans()
@@ -145,31 +113,8 @@ def connect_callback():
 
             who_end_listener.remove("who_end")
 
-    def end_listmode(event, chan: Channel, mode: str):
-        nonlocal quiet_changes
-        if chan is channels.Main and mode == quiet_mode:
-            quiet_changes = []
-            for quiet in chan.modes.get(mode, ()):
-                if re.search(r"^{0}.+!\*@\*$".format(get_ircd().quiet_prefix), quiet):
-                    quiet_changes.append(("-" + mode, quiet))
-            end_listmode_listener.remove("end_listmode")
-            finish_startup_modes()
-
-    def mode_change(event, actor, target):
-        nonlocal mode_seen, server_sync
-        if target is channels.Main:
-            mode_seen = True
-            if event.data["from_server"]:
-                server_sync = True
-            finish_startup_modes()
-
     who_end_listener = EventListener(who_end)
     who_end_listener.install("who_end")
-    if quiet_mode:
-        end_listmode_listener = EventListener(end_listmode)
-        end_listmode_listener.install("end_listmode")
-        mode_change_listener = EventListener(mode_change)
-        mode_change_listener.install("mode_change")
 
 @command("sync", flag="m", pm=True)
 def fsync(wrapper: MessageDispatcher, message: str):

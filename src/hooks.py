@@ -20,6 +20,20 @@ from src import config, context, channels, users
 
 _who_old: dict[str, users.User] = {}
 
+def _record_who_modes(ch, user, modes):
+    if ch is None:
+        return
+    if ch not in user.channels:
+        user.channels[ch] = modes
+        ch.users.add(user)
+    elif user is users.Bot and ch._pending is not None:
+        # JOIN already registered the bot before its initial WHO reply.
+        user.channels[ch].update(modes)
+    else:
+        return
+    for mode in modes:
+        ch.modes.setdefault(mode, set()).add(user)
+
 @hook("whoreply")
 def who_reply(cli, bot_server, bot_nick, chan, ident, host, server, nick, status, hopcount_gecos, *, tags):
     """Handle WHO replies for servers without WHOX support.
@@ -55,13 +69,7 @@ def who_reply(cli, bot_server, bot_nick, chan, ident, host, server, nick, status
         user = users.add(cli, nick=nick, ident=ident, host=host)
 
     ch = channels.get(chan, allow_none=True) if chan != "*" else None
-    if ch is not None and ch not in user.channels:
-        user.channels[ch] = modes
-        ch.users.add(user)
-        for mode in modes:
-            if mode not in ch.modes:
-                ch.modes[mode] = set()
-            ch.modes[mode].add(user)
+    _record_who_modes(ch, user, modes)
 
     _who_old[user.nick] = user
     event = Event("who_result", {}, away=is_away, data=0, old=user)
@@ -126,13 +134,7 @@ def extended_who_reply(cli, bot_server, bot_nick, data, chan, ident, ip_address,
         Event("account_change", {}, old=user).dispatch(new_user, old_account)
 
     ch = channels.get(chan, allow_none=True) if chan != "*" else None
-    if ch is not None and ch not in user.channels:
-        user.channels[ch] = modes
-        ch.users.add(user)
-        for mode in modes:
-            if mode not in ch.modes:
-                ch.modes[mode] = set()
-            ch.modes[mode].add(user)
+    _record_who_modes(ch, new_user, modes)
 
     _who_old[new_user.nick] = user
     event = Event("who_result", {}, away=is_away, data=data, old=user)

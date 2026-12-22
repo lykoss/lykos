@@ -46,6 +46,7 @@ class TestChannelModes(TestCase):
 
     def test_queued_voice_skips_departed_first_target(self):
         self.start_bot("")
+        self.register_bot(opped=True)
         self.register(self.channel)
         departed = users.User(self.cli, "gone", "ident", "gone.example", "gone")
         users._users.add(departed)
@@ -88,6 +89,7 @@ class TestChannelModes(TestCase):
 
     def check_nick_change(self, reuse, voiced=False):
         self.start_bot("")
+        self.register_bot(opped=True)
         self.register(self.channel)
         if voiced:
             self.user.channels[self.channel].add("v")
@@ -119,6 +121,7 @@ class TestChannelModes(TestCase):
 
     def test_queued_voice_expires_when_nick_is_reused_after_part(self):
         self.start_bot("")
+        self.register_bot(opped=True)
         self.register(self.channel)
         self.change()
         hooks.part_chan.func(self.cli, "guest!ident@guest.example", "#game", tags={})
@@ -153,7 +156,171 @@ class TestChannelModes(TestCase):
         ircd = self.enterContext(patch.object(wolfgame, "get_ircd")).return_value
         ircd.quiet_mode = quiet_mode
         ircd.quiet_prefix = ""
+        self.timeout = self.enterContext(patch("threading.Timer"))
         wolfgame.connect_callback()
+
+    def register_bot(self, *, opped=False):
+        self.channel.users.add(users.Bot)
+        users.Bot.channels[self.channel] = {"o"} if opped else set()
+        if opped:
+            self.channel.modes["o"] = {users.Bot}
+
+    def finish_who(self):
+        hooks.end_who.func(self.cli, "irc.example", "bot", "#game", "End of WHO", tags={})
+
+    def grant_op(self):
+        hooks.mode_change.func(self.cli, "service!s@host", "#game", "+o", "bot", tags={})
+
+    def test_ready_from_who_without_initial_mode(self):
+        self.start_bot("q")
+        self.register_bot()
+        self.register(self.channel)
+        self.channel.modes["v"] = {self.user}
+        self.user.channels[self.channel].add("v")
+        hooks.who_reply.func(self.cli, "irc.example", "bot", "#game", "bot", "bot.example",
+                             "irc.example", "bot", "H@", "0 Bot", tags={})
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.finish_who()
+        self.assertIn("o", users.Bot.channels[self.channel])
+        self.assertIn(users.Bot, self.channel.modes["o"])
+        self.send.assert_called_once_with("-m", ("-v", self.user))
+
+    def test_ready_from_whox_without_quiet_support(self):
+        self.start_bot("")
+        self.register_bot()
+        hooks.extended_who_reply.func(self.cli, "irc.example", "bot", "1", "#game", "bot",
+                                      "127.0.0.1", "bot.example", "irc.example", "bot",
+                                      "H@", "0", "0", "bot", "Bot", tags={})
+        self.finish_who()
+        self.send.assert_called_once_with("-m")
+
+    def test_unrelated_mode_does_not_signal_readiness(self):
+        self.start_bot("q")
+        self.register_bot()
+        self.register(self.channel)
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.finish_who()
+        self.change("op!ident@host.example")
+        self.send.assert_not_called()
+        self.grant_op()
+        self.send.assert_called_once_with("-m")
+
+    def test_missing_quiet_does_not_delay_voice_or_allow_late_cleanup(self):
+        self.start_bot("q")
+        self.register_bot(opped=True)
+        self.register(self.channel)
+        self.channel.modes["v"] = {self.user}
+        self.user.channels[self.channel].add("v")
+        self.finish_who()
+        self.send.assert_called_once_with("-m", ("-v", self.user))
+        self.timeout.call_args.args[1]()
+        self.channel.modes["q"] = {"guest!*@*": (None, 0)}
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.send.assert_called_once()
+
+    def test_missing_op_expires_before_late_grant(self):
+        self.start_bot("q")
+        self.register_bot()
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.finish_who()
+        self.timeout.return_value.start.assert_called_once()
+        self.timeout.call_args.args[1]()
+        self.grant_op()
+        self.send.assert_not_called()
+
+    def test_game_preempts_startup(self):
+        self.start_bot("q")
+        self.register_bot()
+        self.finish_who()
+        self.channel.game_state = Mock()
+        self.grant_op()
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.send.assert_not_called()
+
+    def test_late_op_preserves_human_grants(self):
+        self.start_bot("")
+        self.register_bot()
+        self.register(self.channel)
+        self.change("op!ident@host.example", "+mv")
+        self.finish_who()
+        self.grant_op()
+        self.check_voice()
+        self.assertIn("m", self.channel.modes)
+        self.send.assert_not_called()
+
+    def test_late_quiet_reply_only_removes_matching_masks_once(self):
+        self.start_bot("q")
+        self.register_bot(opped=True)
+        self.finish_who()
+        self.send.assert_called_once_with("-m")
+        self.channel.modes["q"] = {"guest!*@*": (None, 0), "*!*@example": (None, 0)}
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.send.assert_called_with(("-q", "guest!*@*"))
+        self.assertEqual(self.send.call_count, 2)
+        self.timeout.return_value.cancel.assert_called_once()
+
+    def test_queued_server_voice_waits_for_op(self):
+        self.check_voice_before_op(queued=True)
+
+    def test_live_server_voice_waits_for_op(self):
+        self.check_voice_before_op(queued=False)
+
+    def check_voice_before_op(self, queued):
+        self.start_bot("")
+        self.register_bot()
+        self.register(self.channel)
+        if not queued:
+            self.finish_who()
+        self.change()
+        if queued:
+            self.finish_who()
+        self.check_voice()
+        self.send.assert_not_called()
+        self.grant_op()
+        self.send.assert_called_once_with("-m", ("-v", self.user))
+        self.change("bot!bot@bot.example", "-v")
+        self.send.assert_called_once()
+
+    def test_human_grant_cancels_deferred_server_devoice(self):
+        self.start_bot("")
+        self.register_bot()
+        self.register(self.channel)
+        self.change()
+        self.finish_who()
+        self.change("op!ident@host.example", "-v")
+        self.change("op!ident@host.example")
+        self.grant_op()
+        self.check_voice()
+        self.send.assert_called_once_with("-m")
+
+    def test_pending_server_correction_expires_without_op(self):
+        self.start_bot("q")
+        self.register_bot()
+        self.register(self.channel)
+        self.change()
+        self.finish_who()
+        self.timeout.call_args.args[1]()
+        self.grant_op()
+        self.send.assert_not_called()
+        # A fresh server message still gets normal synchronization.
+        self.change()
+        self.send.assert_called_once_with("-m", ("-v", self.user))
+
+    def test_replacement_quiet_survives_late_op(self):
+        self.start_bot("q")
+        self.register_bot()
+        self.finish_who()
+        replaced = "guest!*@*"
+        original = "other!*@*"
+        self.channel.modes["q"] = {replaced: (None, 123), original: (None, 123)}
+        hooks.handle_endlistmode(self.cli, "#game", "q")
+        # Same mask, setter and timestamp, but a new quiet entry.
+        with patch("src.channels.time.time", return_value=123):
+            hooks.mode_change.func(self.cli, "op!ident@host.example", "#game", "-q+q",
+                                   replaced, replaced, tags={})
+        self.grant_op()
+        self.send.assert_called_once_with("-m", ("-q", original))
 
     def test_missing_startup_quiet_reply(self):
         self.check_incomplete_startup(mode=True, quiet=False)
@@ -180,6 +347,7 @@ class TestChannelModes(TestCase):
 
     def test_server_voice_without_quiet_reply(self):
         self.start_bot("q")
+        self.register_bot(opped=True)
         self.register(self.channel)
         self.change()
         hooks.end_who.func(self.cli, "irc.example", "bot", "#game", "End of WHO", tags={})
@@ -191,6 +359,7 @@ class TestChannelModes(TestCase):
 
     def test_late_quiet_cleanup_skips_rejoined_member(self):
         self.start_bot("q")
+        self.register_bot()
         self.register(self.channel)
         self.channel.modes["v"] = {self.user}
         self.user.channels[self.channel].add("v")
@@ -201,6 +370,7 @@ class TestChannelModes(TestCase):
             hooks.join_chan.func(self.cli, raw, "#game", "guest", tags={})
         self.change("op!ident@host.example")
         hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.grant_op()
         self.send.assert_called_once_with("-m")
         self.assertIn("v", users.get("guest").channels[self.channel])
 
@@ -212,12 +382,13 @@ class TestChannelModes(TestCase):
 
     def check_late_quiet_cleanup(self, rename):
         self.start_bot("q")
+        self.register_bot()
         hooks.Features.MODES = "3"
         self.send.side_effect = channels.Channel.mode.__get__(self.channel)
         self.register(self.channel)
         self.channel.modes["v"] = {self.user}
         self.user.channels[self.channel].add("v")
-        hooks.mode_change.func(self.cli, "op!ident@host.example", "#game", "+m", tags={})
+        hooks.current_modes.func(self.cli, "irc.example", "bot", "#game", "+m", tags={})
         hooks.end_who.func(self.cli, "irc.example", "bot", "#game", "End of WHO", tags={})
         self.send.assert_not_called()
 
@@ -229,6 +400,7 @@ class TestChannelModes(TestCase):
             hooks.on_account_change.func(self.cli, raw, "newaccount", tags={})
             current = users.get("guest", account="newaccount")
         hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.grant_op()
         self.cli.send.assert_called_once_with("MODE", "#game", "-mv " + current.nick)
         self.assertEqual(self.channel.modes["v"], {current})
         self.assertIn("v", current.channels[self.channel])
@@ -246,6 +418,7 @@ class TestChannelModes(TestCase):
 
     def check_who_first(self, early):
         self.start_bot("q")
+        self.register_bot()
         self.register(self.channel)
         self.channel.modes["v"] = {self.user}
         self.user.channels[self.channel].add("v")
@@ -257,7 +430,8 @@ class TestChannelModes(TestCase):
         self.send.assert_not_called()
 
         hooks.mode_change.func(self.cli, "irc.example", "#game", "+m", tags={})
-        self.send.assert_any_call("-m", ("-v", self.user))
+        self.send.assert_not_called()
+        self.grant_op()
         self.change("bot!bot@bot.example", "-v")
         if not early:
             hooks.handle_endlistmode(self.cli, "#game", "q")
@@ -266,6 +440,7 @@ class TestChannelModes(TestCase):
 
     def check_startup_voice(self, quiet_mode):
         self.start_bot(quiet_mode)
+        self.register_bot(opped=True)
 
         self.change()
         if quiet_mode:
@@ -283,6 +458,7 @@ class TestChannelModes(TestCase):
 
     def test_server_moderation_then_human_voice_before_who(self):
         self.start_bot("")
+        self.register_bot(opped=True)
         hooks.mode_change.func(self.cli, "irc.example", "#game", "+m", tags={})
         self.change("op!ident@host.example")
         self.register(self.channel)
@@ -294,6 +470,7 @@ class TestChannelModes(TestCase):
 
     def test_who_already_reports_human_voice(self):
         self.start_bot("")
+        self.register_bot(opped=True)
         hooks.mode_change.func(self.cli, "irc.example", "#game", "+m", tags={})
         self.change("op!ident@host.example")
         users._users.add(self.user)
@@ -307,6 +484,7 @@ class TestChannelModes(TestCase):
 
     def test_replay_corrects_only_server_granted_voice(self):
         self.start_bot("q")
+        self.register_bot(opped=True)
         other = users.User(self.cli, "other", "ident", "other.example", "other")
         users._users.add(other)
         self.channel.users.add(other)
@@ -354,10 +532,12 @@ class TestChannelModes(TestCase):
 
     def test_human_voice_after_who_before_quiet_list(self):
         self.start_bot("q")
+        self.register_bot()
         self.register(self.channel)
         hooks.end_who.func(self.cli, "irc.example", "bot", "#game", "End of WHO", tags={})
         self.change("op!ident@host.example")
         hooks.handle_endlistmode(self.cli, "#game", "q")
+        self.grant_op()
         self.check_voice()
         self.send.assert_called_once_with("-m")
 
