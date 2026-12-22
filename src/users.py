@@ -457,12 +457,14 @@ class User(IRCContext):
             global Bot
             new.channels = self.channels
             for channel in self.channels:
+                if self.nick != new.nick:
+                    channel.retarget_pending_modes(self.nick, new.nick)
                 channel.users.discard(self)
                 channel.users.add(new)
                 for mode in Features["PREFIX"].values():
                     if self in channel.modes.get(mode, ()):
                         channel.modes[mode].discard(self)
-                        channel.modes[mode].add(self)
+                        channel.modes[mode].add(new)
 
             if not isinstance(new, BotUser):
                 _users.add(new)

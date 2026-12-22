@@ -36,6 +36,7 @@ import urllib.error
 from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Optional
+from weakref import WeakValueDictionary
 
 import src
 from src import db, config, locks, dispatcher, channels, users, hooks, handler, trans, reaper, context, relay, votes
@@ -94,15 +95,43 @@ def connect_callback():
     if SIGUSR2:
         signal.signal(SIGUSR2, sighandler)
 
-    def who_end(event, request):
-        if request is channels.Main:
-            # Devoice all on connect
+    quiet_mode = get_ircd().quiet_mode
+    # The channel status set survives nick/account swaps but is replaced on
+    # rejoin. Weak references keep an incomplete startup from retaining users.
+    voiced_at_who: WeakValueDictionary[int, set[str]] | None = None
+    mode_seen = False
+    server_sync = False
+    quiet_changes: list[tuple[str, str]] | None = None
+
+    def finish_startup_modes():
+        if voiced_at_who is None or not mode_seen or quiet_changes is None:
+            return
+
+        mode_change_listener.remove("mode_change")
+        # Server sync owns voice and moderation once requested. A late
+        # quiet list must never replay corrections from the WHO snapshot.
+        changes: list[str | tuple[str, User | str]] = []
+        if not server_sync:
+            changes.append("-m")
             mode = hooks.Features["PREFIX"]["+"]
-            pending = []
             for user in channels.Main.modes.get(mode, ()):
-                pending.append(("-" + mode, user))
-            accumulator.send(pending)
-            next(accumulator, None)
+                if id(user.channels[channels.Main]) in voiced_at_who:
+                    changes.append(("-" + mode, user))
+        voiced_at_who.clear()
+        changes.extend(quiet_changes)
+        if changes:
+            channels.Main.mode(*changes)
+
+    def who_end(event, request):
+        nonlocal voiced_at_who
+        if request is channels.Main:
+            if quiet_mode:
+                mode = hooks.Features["PREFIX"]["+"]
+                voiced_at_who = WeakValueDictionary()
+                for user in channels.Main.modes.get(mode, ()):
+                    status = user.channels[request]
+                    voiced_at_who[id(status)] = status
+                finish_startup_modes()
 
             # Expire tempbans
             expire_tempbans()
@@ -117,42 +146,30 @@ def connect_callback():
             who_end_listener.remove("who_end")
 
     def end_listmode(event, chan: Channel, mode: str):
-        if chan is channels.Main and mode == get_ircd().quiet_mode:
-            pending = []
+        nonlocal quiet_changes
+        if chan is channels.Main and mode == quiet_mode:
+            quiet_changes = []
             for quiet in chan.modes.get(mode, ()):
                 if re.search(r"^{0}.+!\*@\*$".format(get_ircd().quiet_prefix), quiet):
-                    pending.append(("-" + mode, quiet))
-            accumulator.send(pending)
-            next(accumulator, None)
-
+                    quiet_changes.append(("-" + mode, quiet))
             end_listmode_listener.remove("end_listmode")
+            finish_startup_modes()
 
     def mode_change(event, actor, target):
-        if target is channels.Main: # we may or may not be opped; assume we are
-            accumulator.send(("-m",))
-            next(accumulator, None)
-
-            mode_change_listener.remove("mode_change")
+        nonlocal mode_seen, server_sync
+        if target is channels.Main:
+            mode_seen = True
+            if event.data["from_server"]:
+                server_sync = True
+            finish_startup_modes()
 
     who_end_listener = EventListener(who_end)
     who_end_listener.install("who_end")
-    end_listmode_listener = EventListener(end_listmode)
-    end_listmode_listener.install("end_listmode")
-    mode_change_listener = EventListener(mode_change)
-    mode_change_listener.install("mode_change")
-
-    def accumulate_cmodes(count):
-        modes = []
-        for i in range(count):
-            item = yield
-            modes.extend(item)
-            yield i
-
-        if modes:
-            channels.Main.mode(*modes)
-
-    accumulator = accumulate_cmodes(3)
-    accumulator.send(None)
+    if quiet_mode:
+        end_listmode_listener = EventListener(end_listmode)
+        end_listmode_listener.install("end_listmode")
+        mode_change_listener = EventListener(mode_change)
+        mode_change_listener.install("mode_change")
 
 @command("sync", flag="m", pm=True)
 def fsync(wrapper: MessageDispatcher, message: str):
@@ -161,15 +178,18 @@ def fsync(wrapper: MessageDispatcher, message: str):
 
 @event_listener("sync_modes")
 def on_sync_modes(evt):
-    sync_modes()
+    sync_modes(preserve_voice=evt.data.get("preserve_voice", ()),
+               preserve_moderation=evt.data.get("preserve_moderation", False))
 
-def sync_modes():
+def sync_modes(*, preserve_voice=(), preserve_moderation=False):
     game_state = channels.Main.game_state
-    voices = [None]
+    voices = []
     mode = hooks.Features["PREFIX"]["+"]
     pl = get_players(game_state) if game_state else []
 
     for user in channels.Main.users:
+        if user in preserve_voice:
+            continue
         if game_state and not config.Main.get("gameplay.nightchat") and game_state.current_phase == "night":
             if mode in user.channels[channels.Main]:
                 voices.append(("-" + mode, user))
@@ -178,12 +198,10 @@ def sync_modes():
         elif user not in pl and mode in user.channels[channels.Main]:
             voices.append(("-" + mode, user))
 
-    if game_state and game_state.in_game:
-        voices[0] = "+m"
-    else:
-        voices[0] = "-m"
-
-    channels.Main.mode(*voices)
+    if not preserve_moderation:
+        voices.insert(0, "+m" if game_state and game_state.in_game else "-m")
+    if voices:
+        channels.Main.mode(*voices)
 
 @command("refreshdb", flag="m", pm=True)
 def refreshdb(wrapper: MessageDispatcher, message: str):

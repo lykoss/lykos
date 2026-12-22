@@ -451,24 +451,26 @@ def mode_change(cli, rawnick, chan, mode, *targets, tags):
         users.Bot.modes.update(mode)
         return
 
-    if "!" not in rawnick:
-        # Only sync modes if a server changed modes because
-        # 1) human ops probably know better
-        # 2) other bots might start a fight over modes
-        # 3) recursion; we see our own mode changes.
-        evt = Event("sync_modes", {})
-        evt.dispatch()
-        return
-
-    actor = users.get(rawnick, allow_none=True)
+    from_server = "!" not in rawnick
+    actor = None if from_server else users.get(rawnick, allow_none=True)
     target = channels.add(chan, cli)
-    target.queue("mode_change", {"mode": mode, "targets": targets}, (actor, target))
+    data = {"mode": mode, "targets": targets, "from_server": from_server}
+    target.queue("mode_change", data, (actor, target))
+
+    # Queue sync behind the update during WHO. Leave human and bot changes
+    # alone, including echoes of our own corrections.
+    if from_server and target is channels.Main:
+        target.queue("sync_modes", {}, ())
 
 @event_listener("mode_change", 0) # This should fire before anything else!
 def apply_mode_changes(evt, actor, target):
     """Apply all mode changes before any other event."""
 
-    target.update_modes(actor, evt.data.pop("mode"), evt.data.pop("targets"))
+    mode = evt.data.pop("mode")
+    evt.data["moderation_changed"] = "m" in mode
+    evt.data["voice_grants"] = target.update_modes(
+        actor, mode, evt.data.pop("targets"), status_targets=evt.data.pop("status_targets", None)
+    )
 
 def handle_listmode(cli, chan, mode, target, setter, timestamp):
     """Handle and store list modes."""

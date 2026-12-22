@@ -143,11 +143,42 @@ class Channel(IRCContext):
         else:
             self._pending.append((name, params, args))
 
+    def retarget_pending_modes(self, old_nick: str, new_nick: str | None):
+        """Follow NICK or invalidate a departed member before WHO replay."""
+        if not self._pending:
+            return
+        for name, params, _ in self._pending:
+            if name != "mode_change":
+                continue
+            # Only status arguments are nicknames. Keep the original arguments
+            # for keys, masks and other modes until update_modes parses them.
+            overrides = params.get("status_targets", {})
+            for i, target in enumerate(params["targets"]):
+                nick = overrides.get(i, target)
+                if nick is not None and lower(nick) == lower(old_nick):
+                    overrides[i] = new_nick
+            if overrides:
+                params["status_targets"] = overrides
+
     def dispatch_queue(self):
         if self._pending is not None:
+            # WHO can already reflect later MODEs. Reconcile once after replay,
+            # preserving grants made after the last server sync request.
+            preserve_voice: set[User] | None = None
+            preserve_moderation = False
             for name, params, args in self._pending:
+                if name == "sync_modes":
+                    preserve_voice = set()
+                    preserve_moderation = False
+                    continue
                 Event(name, params).dispatch(*args)
+                if preserve_voice is not None and name == "mode_change":
+                    preserve_voice.update(params.get("voice_grants", ()))
+                    preserve_moderation |= params.get("moderation_changed", False)
             self._pending = None
+            if preserve_voice is not None:
+                Event("sync_modes", {"preserve_voice": preserve_voice,
+                                     "preserve_moderation": preserve_moderation}).dispatch()
 
     def join(self, key=""):
         if self.state in (_States.NotJoined, _States.Left):
@@ -221,7 +252,7 @@ class Channel(IRCContext):
 
             self.client.send("MODE", self.name, "".join(final))
 
-    def update_modes(self, actor, mode, targets):
+    def update_modes(self, actor, mode, targets, *, status_targets=None):
         """Update the channel's mode registry with the new modes.
 
         This is called whenever a MODE event is received. All of the
@@ -230,8 +261,11 @@ class Channel(IRCContext):
         receives them. We don't need all the mode information, but it's
         better to have everything stored than only some parts.
 
+        Return voice grants even if WHO already recorded them.
+
         """
 
+        voice_grants = set()
         set_time = int(time.time()) # for list modes timestamp
         list_modes, all_set, only_set, no_set = Features.CHANMODES
         status_modes = Features.PREFIX.values()
@@ -255,18 +289,32 @@ class Channel(IRCContext):
                 logger.warning("Broken ircd detected: unrecognized channel mode +{0}", c)
                 continue
 
-            if prefix == "+":
-                if c in status_modes: # op/voice status; keep it here and update the user's registry too
-                    if c not in self.modes:
-                        self.modes[c] = set()
-                    user = users.get(targets[i], allow_bot=True)
-                    self.modes[c].add(user)
+            if c in status_modes:
+                # A target may have left while MODE was queued behind WHO.
+                # Consume its argument even when the membership is gone.
+                nick = (status_targets or {}).get(i, targets[i])
+                i += 1
+                if nick is None:
+                    continue
+                user = users.get(nick, allow_bot=True, allow_none=True)
+                if user is None or self not in user.channels:
+                    continue
+                if prefix == "+":
+                    self.modes.setdefault(c, set()).add(user)
                     user.channels[self].add(c)
+                    if c == Features.PREFIX.get("+"):
+                        voice_grants.add(user)
                     if user in self.old_modes:
                         self.old_modes[user].discard(c)
-                    i += 1
+                elif prefix == "-" and c in self.modes:
+                    self.modes[c].discard(user)
+                    user.channels[self].discard(c)
+                    if not self.modes[c]:
+                        del self.modes[c]
+                continue
 
-                elif c in list_modes: # stuff like bans, quiets, and ban and invite exempts
+            if prefix == "+":
+                if c in list_modes: # stuff like bans, quiets, and ban and invite exempts
                     if c not in self.modes:
                         self.modes[c] = {}
                     self.modes[c][targets[i]] = ((actor.rawnick if actor is not None else None), set_time)
@@ -283,16 +331,7 @@ class Channel(IRCContext):
                     self.modes[c] = targ
 
             elif prefix == "-":
-                if c in status_modes:
-                    if c in self.modes:
-                        user = users.get(targets[i], allow_bot=True)
-                        self.modes[c].discard(user)
-                        user.channels[self].discard(c)
-                        if not self.modes[c]:
-                            del self.modes[c]
-                    i += 1
-
-                elif c in list_modes:
+                if c in list_modes:
                     if c in self.modes:
                         self.modes[c].pop(targets[i], None)
                         if not self.modes[c]:
@@ -302,12 +341,14 @@ class Channel(IRCContext):
                 else:
                     if c in all_set:
                         i += 1 # -k needs a target, but we don't care about it
-                    del self.modes[c]
+                    self.modes.pop(c, None)
 
         if "k" in mode:
             self._key = self.modes.get("k", "")
+        return voice_grants
 
     def remove_user(self, user):
+        self.retarget_pending_modes(user.nick, None)
         self.users.remove(user)
         for mode in Features["PREFIX"].values():
             if mode in self.modes:
