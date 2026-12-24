@@ -67,7 +67,7 @@ def get_forced_abstains(var: GameState) -> set[User]:
     return {player for player, count in var.forcevote_counts.items() if count < 0}
 
 @event_listener("del_player")
-def on_del_player(evt: Event, var: gamestate.GameState | gamestate.PregameState, player: User, allroles: set[str], death_triggers: bool):
+def on_del_player(evt: Event, var: GameState | gamestate.PregameState, player: User, allroles: set[str], death_triggers: bool):
     # Players can also leave during the pregame lobby, before this state exists.
     if not isinstance(var, gamestate.GameState):
         return
@@ -106,7 +106,7 @@ def on_transition_night_begin(evt: Event, var: GameState):
     var.forcevote_targets.clear()
 
 @event_listener("reset")
-def on_reset(evt: Event, var: gamestate.GameState | gamestate.PregameState | None):
+def on_reset(evt: Event, var: GameState | gamestate.PregameState | None):
     if isinstance(var, gamestate.GameState):
         var.forcevote_counts.clear()
         var.forcevote_targets.clear()

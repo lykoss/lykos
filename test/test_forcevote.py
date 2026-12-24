@@ -7,6 +7,7 @@ from src.containers import UserList
 from src.events import Event
 from src.gamestate import GameState, PregameState
 from src.gamemodes import GameMode
+from src.messages import messages
 from src.status import forcevote
 from src.users import FakeUser
 
@@ -78,23 +79,28 @@ class TestForceVote(TestCase):
 
     def test_forced_vote_state_isolated_between_games(self):
         other = self.make_game(list(self.var.players))
+        other_target = self.others[0]
         forcevote.add_force_vote(self.var, self.voter, [self.target])
-        forcevote.add_force_abstain(other, self.voter)
+        forcevote.add_force_vote(other, self.voter, [other_target])
         self.assertEqual(forcevote.get_forced_votes(self.var, self.target), {self.voter})
-        self.assertEqual(forcevote.get_forced_abstains(self.var), set())
+        self.assertEqual(forcevote.get_forced_votes(self.var, other_target), set())
         self.assertEqual(forcevote.get_forced_votes(other, self.target), set())
-        self.assertEqual(forcevote.get_forced_abstains(other), {self.voter})
+        self.assertEqual(forcevote.get_forced_votes(other, other_target), {self.voter})
 
         with patch("src.debug.decorators.print_traceback", nullcontext):
             forcevote.on_transition_night_begin(Event("transition_night_begin", {}), self.var)
         self.assertEqual(forcevote.get_all_forced_votes(self.var), set())
-        self.assertEqual(forcevote.get_forced_abstains(other), {self.voter})
         self.assertNotIn(self.voter, self.var.forcevote_targets)
+        self.assertEqual(forcevote.get_forced_votes(other, other_target), {self.voter})
 
     def test_reset_clears_only_current_game(self):
         other = self.make_game(list(self.var.players))
+        other_target, abstainer = self.others[:2]
         forcevote.add_force_vote(self.var, self.voter, [self.target])
-        forcevote.add_force_abstain(other, self.voter)
+        forcevote.add_force_vote(other, self.voter, [other_target])
+        forcevote.add_force_abstain(other, abstainer)
+        self.assertEqual(forcevote.get_forced_abstains(self.var), set())
+        self.assertEqual(forcevote.get_forced_abstains(other), {abstainer})
         with patch("src.debug.decorators.print_traceback", nullcontext):
             evt = Event("reset", {})
             # Reset is also dispatched when no game is running or a lobby is closed.
@@ -104,8 +110,8 @@ class TestForceVote(TestCase):
             forcevote.on_reset(evt, self.var)
         self.assertEqual(forcevote.get_all_forced_votes(self.var), set())
         self.assertNotIn(self.voter, self.var.forcevote_targets)
-        self.assertEqual(forcevote.get_forced_abstains(other), {self.voter})
-
+        self.assertEqual(forcevote.get_forced_votes(other, other_target), {self.voter})
+        self.assertEqual(forcevote.get_forced_abstains(other), {abstainer})
 
     def test_player_leaving_lobby_does_not_touch_active_game(self):
         lobby = PregameState()
@@ -131,3 +137,35 @@ class TestForceVote(TestCase):
             self.assertEqual(forcevote.get_all_forced_votes(self.var), set())
             forcevote.on_del_player(evt, self.var, self.others[0], set(), False)
         self.assertEqual(forcevote.get_forced_abstains(self.var), set())
+
+    def test_removing_targets_does_not_cancel_forced_abstention(self):
+        other_target = self.others[0]
+        forcevote.add_force_vote(self.var, self.voter, [self.target, other_target])
+        with patch("src.debug.decorators.print_traceback", nullcontext):
+            evt = Event("del_player", {})
+            forcevote.on_del_player(evt, self.var, self.target, set(), False)
+            self.assertEqual(forcevote.get_forced_votes(self.var, self.target), set())
+            self.assertEqual(forcevote.get_forced_votes(self.var, other_target), {self.voter})
+
+            forcevote.add_force_abstain(self.var, self.voter)
+            forcevote.add_force_abstain(self.var, self.voter)
+            forcevote.on_del_player(evt, self.var, other_target, set(), False)
+        self.assertNotIn(self.voter, self.var.forcevote_targets)
+        self.assertEqual(forcevote.get_forced_abstains(self.var), {self.voter})
+        self.assertFalse(forcevote.can_vote(self.var, self.voter, self.target))
+
+    def test_revealroles_uses_current_game_only(self):
+        other = self.make_game(list(self.var.players))
+        forcevote.add_force_vote(self.var, self.voter, [self.target])
+        forcevote.add_force_abstain(other, self.voter)
+        with patch("src.debug.decorators.print_traceback", nullcontext):
+            first_evt = Event("revealroles", {"output": []})
+            second_evt = Event("revealroles", {"output": []})
+            forcevote.on_revealroles(first_evt, self.var)
+            forcevote.on_revealroles(second_evt, other)
+        self.assertEqual(first_evt.data["output"], [
+            messages["forced_votes_revealroles"].format([f"{self.voter} ({self.target.nick})"])
+        ])
+        self.assertEqual(second_evt.data["output"], [
+            messages["forced_abstentions_revealroles"].format([self.voter.nick])
+        ])
