@@ -257,14 +257,17 @@ class Channel(IRCContext):
 
             if prefix == "+":
                 if c in status_modes: # op/voice status; keep it here and update the user's registry too
+                    user = users.get(targets[i], allow_bot=True, allow_none=True)
+                    i += 1
+                    # Pending MODEs may refer to users who have since left.
+                    if user is None or self not in user.channels:
+                        continue
                     if c not in self.modes:
                         self.modes[c] = set()
-                    user = users.get(targets[i], allow_bot=True)
                     self.modes[c].add(user)
                     user.channels[self].add(c)
                     if user in self.old_modes:
                         self.old_modes[user].discard(c)
-                    i += 1
 
                 elif c in list_modes: # stuff like bans, quiets, and ban and invite exempts
                     if c not in self.modes:
@@ -284,13 +287,16 @@ class Channel(IRCContext):
 
             elif prefix == "-":
                 if c in status_modes:
+                    target = targets[i]
+                    i += 1
                     if c in self.modes:
-                        user = users.get(targets[i], allow_bot=True)
+                        user = users.get(target, allow_bot=True, allow_none=True)
+                        if user is None or self not in user.channels:
+                            continue
                         self.modes[c].discard(user)
                         user.channels[self].discard(c)
                         if not self.modes[c]:
                             del self.modes[c]
-                    i += 1
 
                 elif c in list_modes:
                     if c in self.modes:
@@ -302,7 +308,7 @@ class Channel(IRCContext):
                 else:
                     if c in all_set:
                         i += 1 # -k needs a target, but we don't care about it
-                    del self.modes[c]
+                    self.modes.pop(c, None)
 
         if "k" in mode:
             self._key = self.modes.get("k", "")
