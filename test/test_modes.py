@@ -2,6 +2,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from src import channels, hooks, users
+from src.events import EventListener
 from src.gamestate import GameState, PregameState, set_gamemode
 
 
@@ -37,10 +38,10 @@ class TestChannelModes(TestCase):
         self.cli.send.reset_mock()
 
     def finish_who(self, channel):
-        hooks.end_who.func(self.cli, "irc.example", "bot", channel.name, "End of WHO", tags={})
+        hooks.end_who.caller(self.cli, "irc.example", "bot", channel.name, "End of WHO", tags={})
 
     def change(self, channel, sender, mode, *targets):
-        hooks.mode_change.func(self.cli, sender, channel.name, mode, *targets, tags={})
+        hooks.mode_change.caller(self.cli, sender, channel.name, mode, *targets, tags={})
 
     def assert_voice(self, channel, voiced):
         self.assertEqual(self.user in channel.modes.get("v", ()), voiced)
@@ -128,3 +129,81 @@ class TestChannelModes(TestCase):
         mode, *targets = modes.split()
         self.assertEqual(mode, "-mvv")
         self.assertCountEqual(targets, ["guest", "op"])
+
+
+    def observe_who_end(self):
+        end = Mock()
+        listener = EventListener(end, listener_id="test-mode-who-end")
+        listener.install("who_end")
+        self.addCleanup(listener.remove, "who_end")
+        return end
+
+    def test_server_remove_absent_flag_then_voice_before_who_end(self):
+        end = self.observe_who_end()
+        self.change(self.channel, "irc.example", "-m+v", "guest")
+        hooks.current_modes.caller(self.cli, "irc.example", "bot", self.channel.name, "+i", tags={})
+        self.assertNotIn("m", self.channel.modes)
+        self.finish_who(self.channel)
+        self.assertIsNone(self.channel._pending)
+        end.assert_called_once()
+        self.assert_voice(self.channel, True)
+        self.assertIn("i", self.channel.modes)
+        self.cli.send.assert_called_once_with("MODE", "#game", "-mv guest")
+
+    def test_server_voice_for_departed_and_present_member_before_who_end(self):
+        end = self.observe_who_end()
+        other = channels.Channel("#other", self.cli)
+        channels._channels["#other"] = other
+        self.join(other)
+        self.change(self.channel, "irc.example", "+vv", "guest", "op")
+        hooks.part_chan.caller(self.cli, "guest!ident@guest.example", self.channel.name, tags={})
+        self.assertNotIn(self.channel, self.user.channels)
+        self.assertIn(other, self.user.channels)
+        self.finish_who(self.channel)
+        self.assertIsNone(self.channel._pending)
+        end.assert_called_once()
+        self.assertEqual(self.channel.modes["v"], {self.op})
+        self.assertIn("v", self.op.channels[self.channel])
+        self.assertNotIn("v", self.user.channels[other])
+        self.cli.send.assert_called_once_with("MODE", "#game", "-mv op")
+
+    def test_server_voice_for_removed_and_present_user_before_who_end(self):
+        self.change(self.channel, "irc.example", "+vv", "guest", "op")
+        hooks.part_chan.caller(self.cli, "guest!ident@guest.example", self.channel.name, tags={})
+        self.assertIsNone(users.get("guest", allow_none=True))
+        self.finish_who(self.channel)
+        self.assertIsNone(self.channel._pending)
+        self.assertEqual(self.channel.modes["v"], {self.op})
+        self.assertIn("v", self.op.channels[self.channel])
+        self.cli.send.assert_called_once_with("MODE", "#game", "-mv op")
+
+    def test_server_devoice_for_departed_and_present_member_before_who_end(self):
+        other = channels.Channel("#other", self.cli)
+        channels._channels["#other"] = other
+        self.join(other)
+        # Both are voiced in the initial WHO membership snapshot.
+        self.channel.modes["v"] = {self.user, self.op}
+        self.user.channels[self.channel].add("v")
+        self.op.channels[self.channel].add("v")
+        self.change(self.channel, "irc.example", "-vv", "guest", "op")
+        hooks.part_chan.caller(self.cli, "guest!ident@guest.example", self.channel.name, tags={})
+        self.assertNotIn(self.channel, self.user.channels)
+        self.finish_who(self.channel)
+        self.assertIsNone(self.channel._pending)
+        self.assertNotIn("v", self.channel.modes)
+        self.assertNotIn("v", self.op.channels[self.channel])
+        self.cli.send.assert_called_once_with("MODE", "#game", "-m")
+
+    def test_server_devoice_for_removed_and_present_user_before_who_end(self):
+        # Both are voiced in the initial WHO membership snapshot.
+        self.channel.modes["v"] = {self.user, self.op}
+        self.user.channels[self.channel].add("v")
+        self.op.channels[self.channel].add("v")
+        self.change(self.channel, "irc.example", "-vv", "guest", "op")
+        hooks.part_chan.caller(self.cli, "guest!ident@guest.example", self.channel.name, tags={})
+        self.assertIsNone(users.get("guest", allow_none=True))
+        self.finish_who(self.channel)
+        self.assertIsNone(self.channel._pending)
+        self.assertNotIn("v", self.channel.modes)
+        self.assertNotIn("v", self.op.channels[self.channel])
+        self.cli.send.assert_called_once_with("MODE", "#game", "-m")
