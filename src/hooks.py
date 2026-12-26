@@ -454,7 +454,7 @@ def mode_change(cli, rawnick, chan, mode, *targets, tags):
     from_server = "!" not in rawnick
     actor = None if from_server else users.get(rawnick, allow_none=True)
     target = channels.add(chan, cli)
-    target.queue("mode_change", {"mode": mode, "targets": targets}, (actor, target))
+    target.queue("mode_change", {"mode": mode, "targets": targets, "from_server": from_server}, (actor, target))
 
     # Synchronize only server changes, after applying them to our mode registry.
     # Human and bot changes are intentional, including echoes of our own MODEs.

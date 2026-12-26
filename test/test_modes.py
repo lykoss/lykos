@@ -1,9 +1,10 @@
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from src import channels, hooks, users
-from src.events import EventListener
+from src import channels, hooks, users, wolfgame
+from src.events import EVENT_CALLBACKS, EventListener
 from src.gamestate import GameState, PregameState, set_gamemode
+from src.transport.irc import IRCD_Solanum
 
 
 class TestChannelModes(TestCase):
@@ -130,6 +131,42 @@ class TestChannelModes(TestCase):
         self.assertEqual(mode, "-mvv")
         self.assertCountEqual(targets, ["guest", "op"])
 
+
+    def test_startup_cleanup_waits_for_user_mode_after_server_mode(self):
+        # Reproduce startup before the bot is opped, with a stale quiet and voice.
+        self.channel.modes["o"].remove(self.bot)
+        self.bot.channels[self.channel].remove("o")
+        self.channel.modes["v"] = {self.user}
+        self.user.channels[self.channel].add("v")
+        self.channel.modes["m"] = None
+        self.enterContext(patch.dict(EVENT_CALLBACKS, {
+            name: list(EVENT_CALLBACKS[name])
+            for name in ("mode_change", "end_listmode", "who_end")
+        }))
+        self.enterContext(patch.object(wolfgame.signal, "signal"))
+        self.enterContext(patch.object(wolfgame.db, "init_vars"))
+        self.enterContext(patch.object(wolfgame.db, "get_pre_restart_state", return_value=[]))
+        self.enterContext(patch.object(wolfgame.db, "expire_tempbans", return_value=[]))
+        self.enterContext(patch.object(wolfgame, "get_ircd", return_value=IRCD_Solanum()))
+        wolfgame.connect_callback()
+
+        self.change(self.channel, "irc.example", "+i")
+        hooks.check_quietlist.caller(self.cli, "irc.example", "bot", self.channel.name,
+                                    "q", "oldguest!*@*", "op", "1", tags={})
+        hooks.end_quietlist.caller(self.cli, "irc.example", "bot", self.channel.name,
+                                  "q", "End of quiet list", tags={})
+        self.finish_who(self.channel)
+        self.assertNotIn("o", self.bot.channels[self.channel])
+        self.assertIsNone(self.channel._pending)
+
+        self.cli.send.reset_mock()
+        self.change(self.channel, "op!ident@host.example", "+o", "bot")
+        self.assertIn("o", self.bot.channels[self.channel])
+        self.cli.send.assert_called_once_with("MODE", "#game", "-qvm oldguest!*@* guest")
+
+        # Startup cleanup remains one-shot.
+        self.change(self.channel, "op!ident@host.example", "+i")
+        self.cli.send.assert_called_once()
 
     def observe_who_end(self):
         end = Mock()

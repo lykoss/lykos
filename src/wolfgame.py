@@ -128,7 +128,8 @@ def connect_callback():
             end_listmode_listener.remove("end_listmode")
 
     def mode_change(event, actor, target):
-        if target is channels.Main: # we may or may not be opped; assume we are
+        # Server MODEs did not trigger startup cleanup before.
+        if target is channels.Main and not event.data.get("from_server"): # we may or may not be opped; assume we are
             accumulator.send(("-m",))
             next(accumulator, None)
 
