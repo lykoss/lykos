@@ -20,20 +20,6 @@ from src import config, context, channels, users
 
 _who_old: dict[str, users.User] = {}
 
-def _record_who_modes(ch, user, modes):
-    if ch is None:
-        return
-    if ch not in user.channels:
-        user.channels[ch] = modes
-        ch.users.add(user)
-    elif user is users.Bot and ch._pending is not None:
-        # JOIN already registered the bot before its initial WHO reply.
-        user.channels[ch].update(modes)
-    else:
-        return
-    for mode in modes:
-        ch.modes.setdefault(mode, set()).add(user)
-
 @hook("whoreply")
 def who_reply(cli, bot_server, bot_nick, chan, ident, host, server, nick, status, hopcount_gecos, *, tags):
     """Handle WHO replies for servers without WHOX support.
@@ -69,7 +55,13 @@ def who_reply(cli, bot_server, bot_nick, chan, ident, host, server, nick, status
         user = users.add(cli, nick=nick, ident=ident, host=host)
 
     ch = channels.get(chan, allow_none=True) if chan != "*" else None
-    _record_who_modes(ch, user, modes)
+    if ch is not None and ch not in user.channels:
+        user.channels[ch] = modes
+        ch.users.add(user)
+        for mode in modes:
+            if mode not in ch.modes:
+                ch.modes[mode] = set()
+            ch.modes[mode].add(user)
 
     _who_old[user.nick] = user
     event = Event("who_result", {}, away=is_away, data=0, old=user)
@@ -134,7 +126,13 @@ def extended_who_reply(cli, bot_server, bot_nick, data, chan, ident, ip_address,
         Event("account_change", {}, old=user).dispatch(new_user, old_account)
 
     ch = channels.get(chan, allow_none=True) if chan != "*" else None
-    _record_who_modes(ch, new_user, modes)
+    if ch is not None and ch not in user.channels:
+        user.channels[ch] = modes
+        ch.users.add(user)
+        for mode in modes:
+            if mode not in ch.modes:
+                ch.modes[mode] = set()
+            ch.modes[mode].add(user)
 
     _who_old[new_user.nick] = user
     event = Event("who_result", {}, away=is_away, data=data, old=user)
@@ -456,23 +454,18 @@ def mode_change(cli, rawnick, chan, mode, *targets, tags):
     from_server = "!" not in rawnick
     actor = None if from_server else users.get(rawnick, allow_none=True)
     target = channels.add(chan, cli)
-    data = {"mode": mode, "targets": targets, "from_server": from_server}
-    target.queue("mode_change", data, (actor, target))
+    target.queue("mode_change", {"mode": mode, "targets": targets}, (actor, target))
 
-    # Queue sync behind the update during WHO. Leave human and bot changes
-    # alone, including echoes of our own corrections.
-    if from_server and target is channels.Main:
+    # Synchronize only server changes, after applying them to our mode registry.
+    # Human and bot changes are intentional, including echoes of our own MODEs.
+    if from_server:
         target.queue("sync_modes", {}, ())
 
 @event_listener("mode_change", 0) # This should fire before anything else!
 def apply_mode_changes(evt, actor, target):
     """Apply all mode changes before any other event."""
 
-    mode = evt.data.pop("mode")
-    evt.data["moderation_changed"] = "m" in mode
-    evt.data["voice_grants"] = target.update_modes(
-        actor, mode, evt.data.pop("targets"), status_targets=evt.data.pop("status_targets", None)
-    )
+    target.update_modes(actor, evt.data.pop("mode"), evt.data.pop("targets"))
 
 def handle_listmode(cli, chan, mode, target, setter, timestamp):
     """Handle and store list modes."""

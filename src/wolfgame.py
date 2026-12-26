@@ -40,7 +40,6 @@ from typing import Optional
 import src
 from src import db, config, locks, dispatcher, channels, users, hooks, handler, trans, reaper, context, relay, votes
 from src.channels import Channel
-from src.startup import StartupModes
 from src.users import User
 from src.random import random
 
@@ -95,11 +94,15 @@ def connect_callback():
     if SIGUSR2:
         signal.signal(SIGUSR2, sighandler)
 
-    startup_modes = StartupModes(get_ircd())
-
     def who_end(event, request):
         if request is channels.Main:
-            startup_modes.who_end(request)
+            # Devoice all on connect
+            mode = hooks.Features["PREFIX"]["+"]
+            pending = []
+            for user in channels.Main.modes.get(mode, ()):
+                pending.append(("-" + mode, user))
+            accumulator.send(pending)
+            next(accumulator, None)
 
             # Expire tempbans
             expire_tempbans()
@@ -113,8 +116,43 @@ def connect_callback():
 
             who_end_listener.remove("who_end")
 
+    def end_listmode(event, chan: Channel, mode: str):
+        if chan is channels.Main and mode == get_ircd().quiet_mode:
+            pending = []
+            for quiet in chan.modes.get(mode, ()):
+                if re.search(r"^{0}.+!\*@\*$".format(get_ircd().quiet_prefix), quiet):
+                    pending.append(("-" + mode, quiet))
+            accumulator.send(pending)
+            next(accumulator, None)
+
+            end_listmode_listener.remove("end_listmode")
+
+    def mode_change(event, actor, target):
+        if target is channels.Main: # we may or may not be opped; assume we are
+            accumulator.send(("-m",))
+            next(accumulator, None)
+
+            mode_change_listener.remove("mode_change")
+
     who_end_listener = EventListener(who_end)
     who_end_listener.install("who_end")
+    end_listmode_listener = EventListener(end_listmode)
+    end_listmode_listener.install("end_listmode")
+    mode_change_listener = EventListener(mode_change)
+    mode_change_listener.install("mode_change")
+
+    def accumulate_cmodes(count):
+        modes = []
+        for i in range(count):
+            item = yield
+            modes.extend(item)
+            yield i
+
+        if modes:
+            channels.Main.mode(*modes)
+
+    accumulator = accumulate_cmodes(3)
+    accumulator.send(None)
 
 @command("sync", flag="m", pm=True)
 def fsync(wrapper: MessageDispatcher, message: str):
@@ -123,18 +161,15 @@ def fsync(wrapper: MessageDispatcher, message: str):
 
 @event_listener("sync_modes")
 def on_sync_modes(evt):
-    sync_modes(preserve_voice=evt.data.get("preserve_voice", ()),
-               preserve_moderation=evt.data.get("preserve_moderation", False))
+    sync_modes()
 
-def sync_modes(*, preserve_voice=(), preserve_moderation=False):
+def sync_modes():
     game_state = channels.Main.game_state
-    voices = []
+    voices = [None]
     mode = hooks.Features["PREFIX"]["+"]
     pl = get_players(game_state) if game_state else []
 
     for user in channels.Main.users:
-        if user in preserve_voice:
-            continue
         if game_state and not config.Main.get("gameplay.nightchat") and game_state.current_phase == "night":
             if mode in user.channels[channels.Main]:
                 voices.append(("-" + mode, user))
@@ -143,10 +178,12 @@ def sync_modes(*, preserve_voice=(), preserve_moderation=False):
         elif user not in pl and mode in user.channels[channels.Main]:
             voices.append(("-" + mode, user))
 
-    if not preserve_moderation:
-        voices.insert(0, "+m" if game_state and game_state.in_game else "-m")
-    if voices:
-        channels.Main.mode(*voices)
+    if game_state and game_state.in_game:
+        voices[0] = "+m"
+    else:
+        voices[0] = "-m"
+
+    channels.Main.mode(*voices)
 
 @command("refreshdb", flag="m", pm=True)
 def refreshdb(wrapper: MessageDispatcher, message: str):
